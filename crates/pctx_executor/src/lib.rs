@@ -25,11 +25,10 @@ use tracing::{debug, warn};
 
 pub mod events;
 
-/// Serializes V8 isolate creation, active runtime polls, result extraction, and destruction.
+/// Serializes V8 isolate creation, execution, result extraction, and destruction.
 ///
-/// An execution releases this lock only when its futures return `Pending`, while no V8
-/// code is running. This lets another MCP request make progress while a script awaits a
-/// tool result without allowing concurrent V8 access from different OS threads.
+/// The guard spans the complete runtime lifetime, including awaits. This avoids
+/// interleaving V8 runtimes; cancellation and the watchdog handle stopped work.
 static V8_MUTEX: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| {
     init_v8_platform();
     Mutex::new(())
