@@ -176,8 +176,10 @@ impl PctxMcpService {
     #[tool(title = "Execute Bash")]
     async fn execute_bash(
         &self,
+        ctx: RequestContext<RoleServer>,
         Parameters(input): Parameters<ExecuteBashInput>,
     ) -> McpResult<CallToolResult> {
+        let cancellation_token = ctx.ct.clone();
         // Capture current tracing context to propagate to spawned thread
         let current_span = tracing::Span::current();
 
@@ -196,7 +198,7 @@ impl PctxMcpService {
 
             rt.block_on(async {
                 code_mode
-                    .execute_bash(&command)
+                    .execute_bash_with_cancellation(&command, cancellation_token)
                     .await
                     .map_err(|e| anyhow::anyhow!("Execution error: {e}"))
             })

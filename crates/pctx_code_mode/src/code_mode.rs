@@ -516,6 +516,24 @@ impl CodeMode {
     /// Execute bash commands directly in the virtual filesystem
     #[instrument(skip(self), err)]
     pub async fn execute_bash(&self, command: &str) -> Result<ExecuteBashOutput> {
+        self.execute_bash_inner(command, None).await
+    }
+
+    /// Execute an MCP Bash request without a fixed deadline, retaining caller cancellation.
+    pub async fn execute_bash_with_cancellation(
+        &self,
+        command: &str,
+        cancellation_token: CancellationToken,
+    ) -> Result<ExecuteBashOutput> {
+        self.execute_bash_inner(command, Some(cancellation_token))
+            .await
+    }
+
+    async fn execute_bash_inner(
+        &self,
+        command: &str,
+        cancellation_token: Option<CancellationToken>,
+    ) -> Result<ExecuteBashOutput> {
         debug!(command = %command, "Executing bash command");
 
         // Wrap bash command in async IIFE and export the result
@@ -539,8 +557,13 @@ export default result;"#,
 
         debug!(to_execute = %to_execute, "Executing bash in sandbox");
 
-        let execution_res =
-            pctx_executor::execute(&to_execute, pctx_executor::ExecuteOptions::new()).await?;
+        let options = pctx_executor::ExecuteOptions::new();
+        let execution_res = if let Some(token) = cancellation_token {
+            pctx_executor::execute_with_cancellation(&to_execute, options.without_timeout(), token)
+                .await?
+        } else {
+            pctx_executor::execute(&to_execute, options).await?
+        };
 
         // Extract stdout and stderr from the bash result object
         // The output field contains the result object: { stdout, stderr, exitCode }
@@ -778,6 +801,23 @@ export default result;"#,
 mod tests {
     use super::*;
     use crate::model::CallbackConfig;
+
+    #[tokio::test]
+    async fn cancelled_bash_request_does_not_run_and_next_command_succeeds() {
+        let cm = CodeMode::default();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let error = cm
+            .execute_bash_with_cancellation("echo should-not-run", cancellation)
+            .await
+            .expect_err("cancelled MCP Bash request must be rejected");
+        assert!(error.to_string().to_lowercase().contains("cancel"));
+
+        let next = cm.execute_bash("echo ready").await.unwrap();
+        assert_eq!(next.exit_code, 0);
+        assert_eq!(next.stdout.trim(), "ready");
+    }
 
     fn cb(name: &str) -> CallbackConfig {
         CallbackConfig {
