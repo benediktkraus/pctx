@@ -709,12 +709,13 @@ async fn execute_code(
         let _ = watchdog.join();
     }
 
-    // Cleanup, result extraction, and JsRuntime destruction also touch V8 and
-    // therefore remain serialized, including cancellation and timeout paths.
-    let active_guard = lock_v8_access();
+    // Drop the Deno op future, then forward any active MCP cancellations while
+    // the request peer and transport are still available. Keep V8 access serialized.
     drop(execution_future);
     drop(joined_future);
     if let Some(message) = stop_reason {
+        options.registry.cancel_pending_mcp_requests().await;
+        let active_guard = lock_v8_access();
         js_runtime.drop_under_guard();
         drop(active_guard);
         return Ok(InternalExecuteResult {
@@ -735,6 +736,7 @@ async fn execute_code(
     };
     debug!("Eval and event loop futures resolved");
 
+    let active_guard = lock_v8_access();
     let result = process_execution_results(
         js_runtime.get_mut(),
         mod_id,

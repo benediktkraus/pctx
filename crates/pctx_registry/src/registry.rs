@@ -7,22 +7,33 @@ use crate::{
 };
 use pctx_config::server::ServerConfig;
 use rmcp::{
+    RoleClient,
     model::{
-        CallToolRequestParams, CallToolResult, ClientRequest, JsonObject, RawContent, Request,
-        ServerResult,
+        CallToolRequestParams, CallToolResult, CancelledNotification, CancelledNotificationParam,
+        ClientRequest, JsonObject, RawContent, Request, RequestId, ServerResult,
     },
-    service::PeerRequestOptions,
+    service::{Peer, PeerRequestOptions},
 };
 use serde_json::json;
 use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, Mutex as StdMutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Instant, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
+
+struct PendingMcpRequest {
+    peer: Peer<RoleClient>,
+    request_id: RequestId,
+}
+
+static NEXT_PENDING_MCP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 pub type CallbackFn = Arc<
     dyn Fn(
@@ -77,6 +88,8 @@ pub struct PctxRegistry {
     trace: RegistryTrace,
     /// Cancellation inherited from the enclosing Code Mode request, when present.
     cancellation_token: Option<CancellationToken>,
+    /// Active upstream peers needed to send cancellation after a Deno op future is dropped.
+    pending_mcp_requests: Arc<StdMutex<HashMap<u64, PendingMcpRequest>>>,
 }
 
 impl PctxRegistry {
@@ -107,6 +120,46 @@ impl PctxRegistry {
     pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
         self.cancellation_token = Some(token);
         self
+    }
+
+    fn track_pending_mcp_request(&self, peer: Peer<RoleClient>, request_id: RequestId) -> u64 {
+        let key = NEXT_PENDING_MCP_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        self.pending_mcp_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, PendingMcpRequest { peer, request_id });
+        key
+    }
+
+    fn remove_pending_mcp_request(&self, key: u64) -> Option<PendingMcpRequest> {
+        self.pending_mcp_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+    }
+
+    /// Forward cancellation for active upstream calls before dropping a Code Mode runtime.
+    pub async fn cancel_pending_mcp_requests(&self) {
+        let pending = {
+            let mut requests = self
+                .pending_mcp_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            requests
+                .drain()
+                .map(|(_, request)| request)
+                .collect::<Vec<_>>()
+        };
+
+        for request in pending {
+            let notification = CancelledNotification::new(CancelledNotificationParam {
+                request_id: request.request_id.clone(),
+                reason: Some("enclosing MCP request cancelled".to_string()),
+            });
+            if let Err(error) = request.peer.send_notification(notification.into()).await {
+                warn!(request_id = ?request.request_id, error = %error, "Could not forward MCP cancellation");
+            }
+        }
     }
 
     /// Returns the underlying connection pool shared by this registry.
@@ -367,6 +420,8 @@ impl PctxRegistry {
                             mcp_id.id()
                         ))
                     })?;
+                let pending_request_id =
+                    self.track_pending_mcp_request(request.peer.clone(), request.id.clone());
                 let response = if let Some(token) = self.cancellation_token.as_ref() {
                     let response = tokio::select! {
                         biased;
@@ -375,26 +430,28 @@ impl PctxRegistry {
                     };
                     match response {
                         None => {
-                            if let Err(error) = request
-                                .cancel(Some("enclosing MCP request cancelled".to_string()))
-                                .await
-                            {
-                                warn!(error = %error, "Could not forward MCP cancellation");
-                            }
+                            // The enclosing executor sends the tracked cancellation after it
+                            // drops this Deno op future, so the notification is awaited on a
+                            // live runtime rather than being canceled with this future.
                             return Err(RegistryError::ToolCall(format!(
                                 "Tool call \"{}\" cancelled",
                                 mcp_id.id()
                             )));
                         }
-                        Some(response) => response.map_err(|_| {
-                            RegistryError::ToolCall(format!(
-                                "Tool call \"{}\" transport closed",
-                                mcp_id.id()
-                            ))
-                        })?,
+                        Some(response) => {
+                            self.remove_pending_mcp_request(pending_request_id);
+                            response.map_err(|_| {
+                                RegistryError::ToolCall(format!(
+                                    "Tool call \"{}\" transport closed",
+                                    mcp_id.id()
+                                ))
+                            })?
+                        }
                     }
                 } else {
-                    request.await_response().await
+                    let response = request.await_response().await;
+                    self.remove_pending_mcp_request(pending_request_id);
+                    response
                 };
                 let tool_result = response
                     .map_err(|e| {
