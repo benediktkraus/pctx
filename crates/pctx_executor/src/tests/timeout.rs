@@ -125,3 +125,65 @@ export default await run();
         .expect("another execution should work after cancellation");
     assert_eq!(next.output, Some(json!(42)));
 }
+
+#[tokio::test]
+#[serial]
+async fn dropping_an_execute_future_cancels_its_worker() {
+    let registry = PctxRegistry::default();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    registry
+        .add_callback(
+            "test__start_drop",
+            Arc::new(move |_| {
+                let started_tx = started_tx
+                    .lock()
+                    .expect("started lock")
+                    .take()
+                    .expect("start callback called once");
+                Box::pin(async move {
+                    let _ = started_tx.send(());
+                    Ok(json!(true))
+                })
+            }),
+        )
+        .expect("register start callback");
+
+    let execution = tokio::spawn(async move {
+        execute_with_cancellation(
+            r#"
+async function run() {
+    await invokeInternal({ name: "test__start_drop" });
+    while (true) {}
+}
+export default await run();
+"#,
+            ExecuteOptions::new()
+                .with_registry(registry)
+                .without_timeout(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("execution should reach the callback")
+        .expect("callback should signal start");
+
+    execution.abort();
+    assert!(
+        execution
+            .await
+            .expect_err("caller task should be aborted")
+            .is_cancelled()
+    );
+
+    let next = tokio::time::timeout(
+        Duration::from_secs(10),
+        execute("export default 6 * 7;", ExecuteOptions::new()),
+    )
+    .await
+    .expect("next execution should not wait behind the cancelled worker")
+    .expect("next execution should return a result");
+    assert_eq!(next.output, Some(json!(42)));
+}

@@ -117,8 +117,11 @@ impl PctxRegistry {
     }
 
     /// Attach the enclosing MCP request cancellation signal to downstream calls.
+    /// Pending request tracking is scoped to this cancellation owner even when
+    /// actions, traces, and the connection pool are shared with registry clones.
     pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
         self.cancellation_token = Some(token);
+        self.pending_mcp_requests = Arc::default();
         self
     }
 

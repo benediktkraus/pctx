@@ -56,6 +56,11 @@ fn main() {
     // Tell cargo to rerun this build script if runtime.js, just-bash/bundle.js, or build.rs changes
     println!("cargo:rerun-if-changed=src/runtime.js");
     println!("cargo:rerun-if-changed=src/just-bash/bundle.js");
+    println!("cargo:rerun-if-changed=../pctx_type_check_runtime/src/typescript.min.js");
+    println!("cargo:rerun-if-changed=../pctx_type_check_runtime/src/type_check_runtime.js");
+    println!(
+        "cargo:rerun-if-changed=../pctx_type_check_runtime/src/type_check_runtime_generated.js"
+    );
     println!("cargo:rerun-if-changed=build.rs");
 
     // Get the output directory
@@ -68,7 +73,10 @@ fn main() {
             cargo_manifest_dir: env!("CARGO_MANIFEST_DIR"),
             startup_snapshot: None,
             skip_op_registration: false,
-            extensions: vec![pctx_runtime_snapshot::init()],
+            extensions: vec![
+                pctx_runtime_snapshot::init(),
+                pctx_type_check_runtime::type_check_extension(),
+            ],
             extension_transpiler: None,
             with_runtime_cb: None,
         },

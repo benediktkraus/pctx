@@ -139,8 +139,13 @@ static TS_LIBS_JSON: &str = include_str!("../ts-libs.json");
 deno_core::extension!(
     pctx_type_check_snapshot,
     esm_entry_point = "ext:pctx_type_check_snapshot/type_check_runtime_generated.js",
-    esm = [ dir "src", "type_check_runtime_generated.js" ],
+    esm = [ dir "src", "typescript.min.js", "type_check_runtime_generated.js" ],
 );
+
+/// Create the extension required to restore the type-check modules from a snapshot.
+pub fn type_check_extension() -> deno_core::Extension {
+    pctx_type_check_snapshot::init()
+}
 
 /// Initialize the V8 platform. Must be called before any `JsRuntime` is created.
 /// Safe to call multiple times - only the first call has effect.
@@ -188,6 +193,22 @@ pub fn init_v8_platform() {
 /// # }
 /// ```
 pub fn type_check(code: &str) -> Result<CheckResult> {
+    type_check_with_runtime_options(
+        code,
+        RuntimeOptions {
+            module_loader: Some(Rc::new(deno_core::NoopModuleLoader)),
+            startup_snapshot: Some(TYPE_CHECK_SNAPSHOT),
+            extensions: vec![type_check_extension()],
+            ..Default::default()
+        },
+    )
+}
+
+/// Type check using caller-provided runtime options and startup snapshot.
+pub fn type_check_with_runtime_options(
+    code: &str,
+    runtime_options: RuntimeOptions,
+) -> Result<CheckResult> {
     // First do a quick syntax check with deno_ast
     let parse_result = deno_ast::parse_module(deno_ast::ParseParams {
         specifier: deno_ast::ModuleSpecifier::parse("file:///check.ts")
@@ -217,12 +238,7 @@ pub fn type_check(code: &str) -> Result<CheckResult> {
     init_v8_platform();
 
     // The type checker never loads modules; refuse all of them rather than reading the host filesystem.
-    let mut js_runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(deno_core::NoopModuleLoader)),
-        startup_snapshot: Some(TYPE_CHECK_SNAPSHOT),
-        extensions: vec![pctx_type_check_snapshot::init()],
-        ..Default::default()
-    });
+    let mut js_runtime = JsRuntime::new(runtime_options);
 
     // Inject TypeScript lib files as a global variable
     let inject_libs_script = format!("globalThis.TS_LIBS = {};", TS_LIBS_JSON);

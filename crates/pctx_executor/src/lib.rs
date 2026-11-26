@@ -3,16 +3,13 @@ use deno_core::ModuleCodeString;
 use deno_core::RuntimeOptions;
 use deno_core::anyhow;
 use deno_core::error::CoreError;
-use futures::{
-    future::poll_fn,
-    lock::{Mutex, MutexGuard},
-};
+use futures::future::poll_fn;
 use pctx_registry::PctxRegistry;
+use pctx_type_check_runtime::init_v8_platform;
 pub use pctx_type_check_runtime::{CheckResult, Diagnostic, is_relevant_error};
-use pctx_type_check_runtime::{init_v8_platform, type_check};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, mpsc};
 use std::{
     future::Future,
     rc::Rc,
@@ -20,19 +17,76 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{Span, debug, warn};
 
 pub mod events;
 
-/// Serializes V8 isolate creation, execution, result extraction, and destruction.
-///
-/// The guard spans the complete runtime lifetime, including awaits. This avoids
-/// interleaving V8 runtimes; cancellation and the watchdog handle stopped work.
-static V8_MUTEX: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| {
-    init_v8_platform();
-    Mutex::new(())
-});
+struct ExecutionRequest {
+    code: String,
+    options: ExecuteOptions,
+    cancellation_token: CancellationToken,
+    span: Span,
+    reply: oneshot::Sender<Result<ExecuteResult>>,
+}
+
+/// V8 initializes on this thread, which owns creation of each execution thread.
+static EXECUTION_DISPATCHER: OnceLock<std::result::Result<mpsc::Sender<ExecutionRequest>, String>> =
+    OnceLock::new();
+
+fn execution_dispatcher() -> Result<&'static mpsc::Sender<ExecutionRequest>> {
+    EXECUTION_DISPATCHER
+        .get_or_init(|| {
+            let (request_tx, request_rx) = mpsc::channel::<ExecutionRequest>();
+            let (initialized_tx, initialized_rx) = mpsc::sync_channel(0);
+            std::thread::Builder::new()
+                .name("pctx-v8-dispatcher".to_string())
+                .spawn(move || {
+                    init_v8_platform();
+                    let _ = initialized_tx.send(());
+                    while let Ok(request) = request_rx.recv() {
+                        let spawn_result = std::thread::Builder::new()
+                            .name("pctx-v8-execution".to_string())
+                            .spawn(move || {
+                                let ExecutionRequest {
+                                    code,
+                                    options,
+                                    cancellation_token,
+                                    span,
+                                    reply,
+                                } = request;
+                                let _span = span.enter();
+                                let result = match tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                {
+                                    Ok(runtime) => runtime.block_on(execute_inner(
+                                        &code,
+                                        options,
+                                        Some(cancellation_token),
+                                    )),
+                                    Err(error) => Err(DenoExecutorError::InternalError(format!(
+                                        "Failed to start execution runtime: {error}"
+                                    ))),
+                                };
+                                let _ = reply.send(result);
+                            });
+                        if let Err(error) = spawn_result {
+                            tracing::error!(%error, "Failed to start V8 execution thread");
+                        }
+                    }
+                })
+                .map_err(|error| format!("Failed to start V8 dispatcher: {error}"))?;
+            initialized_rx
+                .recv()
+                .map_err(|_| "V8 dispatcher exited during initialization".to_string())?;
+            Ok(request_tx)
+        })
+        .as_ref()
+        .map_err(|error| DenoExecutorError::InternalError(error.clone()))
+}
 
 /// Synchronous serialization for V8 entry points and runtime destruction.
 ///
@@ -102,6 +156,19 @@ impl Drop for SerializedJsRuntime {
         if self.0.is_some() {
             let _guard = lock_v8_access();
             self.drop_under_guard();
+        }
+    }
+}
+
+struct CancelExecutionOnDrop {
+    token: CancellationToken,
+    armed: bool,
+}
+
+impl Drop for CancelExecutionOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
         }
     }
 }
@@ -236,7 +303,7 @@ pub enum DenoExecutorError {
 /// # }
 /// ```
 pub async fn execute(code: &str, options: ExecuteOptions) -> Result<ExecuteResult> {
-    execute_inner(code, options, None).await
+    dispatch_execution(code, options, None).await
 }
 
 /// Execute code with a request cancellation signal and the supplied execution options.
@@ -247,7 +314,43 @@ pub async fn execute_with_cancellation(
     options: ExecuteOptions,
     cancellation_token: CancellationToken,
 ) -> Result<ExecuteResult> {
-    execute_inner(code, options, Some(cancellation_token)).await
+    dispatch_execution(code, options, Some(cancellation_token)).await
+}
+
+async fn dispatch_execution(
+    code: &str,
+    options: ExecuteOptions,
+    cancellation_token: Option<CancellationToken>,
+) -> Result<ExecuteResult> {
+    Handle::try_current().map_err(|error| {
+        DenoExecutorError::InternalError(format!("No Tokio runtime is active: {error}"))
+    })?;
+    let cancellation_token =
+        cancellation_token.map_or_else(CancellationToken::new, |token| token.child_token());
+    let mut cancel_on_drop = CancelExecutionOnDrop {
+        token: cancellation_token.clone(),
+        armed: true,
+    };
+    let registry = options
+        .registry
+        .clone()
+        .with_cancellation_token(cancellation_token.clone());
+    let options = options.with_registry(registry);
+    let (reply, result) = oneshot::channel();
+    execution_dispatcher()?
+        .send(ExecutionRequest {
+            code: code.to_string(),
+            options,
+            cancellation_token,
+            span: Span::current(),
+            reply,
+        })
+        .map_err(|_| DenoExecutorError::InternalError("V8 dispatcher exited".to_string()))?;
+    let result = result.await.map_err(|_| {
+        DenoExecutorError::InternalError("V8 execution thread exited unexpectedly".to_string())
+    })?;
+    cancel_on_drop.armed = false;
+    result
 }
 
 async fn execute_inner(
@@ -261,13 +364,17 @@ async fn execute_inner(
     );
 
     let started_at = SystemTime::now();
-
-    let v8_guard = acquire_v8_lock(cancellation_token.as_ref()).await?;
+    if cancellation_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Err(DenoExecutorError::Cancelled);
+    }
 
     let typecheck_started_at = SystemTime::now();
     let check_result = {
         let _active_v8 = lock_v8_access();
-        run_type_check(code)?
+        run_type_check(code, options.registry.clone())?
     };
     let typecheck_ended_at = SystemTime::now();
 
@@ -317,7 +424,7 @@ async fn execute_inner(
 
     debug!(runtime = "type_check", "Type check passed");
 
-    let exec_result = execute_code(code, options, cancellation_token, v8_guard)
+    let exec_result = execute_code(code, options, cancellation_token)
         .await
         .map_err(|e| DenoExecutorError::InternalError(e.to_string()))?;
 
@@ -365,22 +472,39 @@ async fn execute_inner(
     })
 }
 
-async fn acquire_v8_lock(
-    cancellation_token: Option<&CancellationToken>,
-) -> Result<MutexGuard<'static, ()>> {
-    match cancellation_token {
-        Some(token) => tokio::select! {
-            biased;
-            _ = token.cancelled() => Err(DenoExecutorError::Cancelled),
-            guard = V8_MUTEX.lock() => Ok(guard),
-        },
-        None => Ok(V8_MUTEX.lock().await),
-    }
+async fn poll_v8_future<F: Future>(future: F) -> F::Output {
+    let mut future = Some(Box::pin(future));
+    poll_fn(|cx| {
+        let _active_v8 = lock_v8_access();
+        let result = future
+            .as_mut()
+            .expect("V8 future already completed")
+            .as_mut()
+            .poll(cx);
+        match result {
+            Poll::Ready(result) => {
+                drop(future.take());
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 #[tracing::instrument(skip(code), fields(runtime = "type_check", code_length = code.len()))]
-fn run_type_check(code: &str) -> Result<CheckResult> {
-    let mut check_result = type_check(code)?;
+fn run_type_check(code: &str, registry: PctxRegistry) -> Result<CheckResult> {
+    let runtime_options = RuntimeOptions {
+        module_loader: Some(Rc::new(deno_core::NoopModuleLoader)),
+        startup_snapshot: Some(pctx_code_execution_runtime::RUNTIME_SNAPSHOT),
+        extensions: vec![
+            pctx_code_execution_runtime::pctx_runtime_snapshot::init(registry),
+            pctx_type_check_runtime::type_check_extension(),
+        ],
+        ..Default::default()
+    };
+    let mut check_result =
+        pctx_type_check_runtime::type_check_with_runtime_options(code, runtime_options)?;
 
     if !check_result.success && !check_result.diagnostics.is_empty() {
         // filter for only relevant diagnostics
@@ -474,11 +598,8 @@ async fn execute_code(
     code: &str,
     options: ExecuteOptions,
     cancellation_token: Option<CancellationToken>,
-    _v8_guard: MutexGuard<'static, ()>,
 ) -> anyhow::Result<InternalExecuteResult> {
     debug!("Starting code execution");
-
-    // The caller holds V8_MUTEX while the runtime and module are created.
 
     // Transpile TypeScript to JavaScript
     let js_code = match pctx_deno_transpiler::transpile(code, None) {
@@ -507,9 +628,10 @@ async fn execute_code(
     };
 
     // Build extensions list
-    let extensions = vec![pctx_code_execution_runtime::pctx_runtime_snapshot::init(
-        options.registry.clone(),
-    )];
+    let extensions = vec![
+        pctx_code_execution_runtime::pctx_runtime_snapshot::init(options.registry.clone()),
+        pctx_type_check_runtime::type_check_extension(),
+    ];
 
     // Create JsRuntime from `pctx_runtime` snapshot and extension
     // The snapshot contains the ESM code pre-compiled, and init() registers both ops and ESM
@@ -533,13 +655,13 @@ async fn execute_code(
 
     // Load and evaluate the transpiled code as a module
     debug!(main_module =? main_module, "Loading module into runtime");
-    let mod_id = match {
+    let load_future = {
         let _active_v8 = lock_v8_access();
         js_runtime
             .get_mut()
             .load_side_es_module_from_code(&main_module, ModuleCodeString::from(js_code))
-            .await
-    } {
+    };
+    let mod_id = match poll_v8_future(load_future).await {
         Ok(id) => {
             debug!(module_id = id, "Module loaded successfully");
             id
@@ -564,7 +686,10 @@ async fn execute_code(
     // synchronous JavaScript that never yields. Polling the token here only sets
     // the cancellation signal; it does not impose an elapsed-time limit.
     let timeout = (options.timeout != NO_TIMEOUT).then_some(options.timeout);
-    let isolate = js_runtime.get_mut().v8_isolate().thread_safe_handle();
+    let isolate = {
+        let _active_v8 = lock_v8_access();
+        js_runtime.get_mut().v8_isolate().thread_safe_handle()
+    };
     let terminated = Arc::new(AtomicBool::new(false));
     let (watchdog_stop, watchdog) = if timeout.is_some() || cancellation_token.is_some() {
         let stopped = Arc::new(AtomicBool::new(false));
@@ -634,8 +759,8 @@ async fn execute_code(
             })
     };
 
-    // Keep the caller's V8_MUTEX guard for the complete runtime lifetime. V8
-    // isolates cannot be interleaved while one is suspended in an async op.
+    // Each execution owns its OS thread; serialize only active V8 access so an
+    // isolate awaiting MCP I/O does not block another execution.
     let mut joined_future = Box::pin(async { futures::join!(eval_future, event_loop_future) });
     let mut execution_future = Box::pin(poll_fn(|cx| {
         let _active_v8 = lock_v8_access();
@@ -709,10 +834,11 @@ async fn execute_code(
         let _ = watchdog.join();
     }
 
-    // Drop the Deno op future, then forward any active MCP cancellations while
-    // the request peer and transport are still available. Keep V8 access serialized.
+    // Drop V8 futures while serialized, then forward any active MCP cancellations.
+    let active_guard = lock_v8_access();
     drop(execution_future);
     drop(joined_future);
+    drop(active_guard);
     if let Some(message) = stop_reason {
         options.registry.cancel_pending_mcp_requests().await;
         let active_guard = lock_v8_access();

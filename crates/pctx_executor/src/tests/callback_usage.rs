@@ -117,3 +117,80 @@ export default await test();
     );
     assert!(result.diagnostics.is_empty(), "Should have no type errors");
 }
+
+#[serial]
+#[tokio::test]
+async fn an_execution_waiting_on_a_tool_does_not_block_an_independent_execution() {
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    let registry = PctxRegistry::default();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let started_tx = Arc::new(StdMutex::new(Some(started_tx)));
+    let release_rx = Arc::new(StdMutex::new(Some(release_rx)));
+    registry
+        .add_callback(
+            "overlap__wait",
+            Arc::new(move |_| {
+                let started = started_tx
+                    .lock()
+                    .expect("started lock")
+                    .take()
+                    .expect("wait tool called once");
+                let release = release_rx
+                    .lock()
+                    .expect("release lock")
+                    .take()
+                    .expect("wait tool called once");
+                Box::pin(async move {
+                    let _ = started.send(());
+                    release.await.map_err(|error| error.to_string())?;
+                    Ok(json!("released"))
+                })
+            }),
+        )
+        .expect("register the wait callback");
+    registry
+        .add_callback(
+            "overlap__quick",
+            Arc::new(move |_| Box::pin(async { Ok(json!("pong")) })),
+        )
+        .expect("register the quick callback");
+
+    let waiting_registry = registry.clone();
+    let waiting = tokio::spawn(async move {
+        execute(
+            r#"export default await invokeInternal({ name: "overlap__wait" });"#,
+            ExecuteOptions::new()
+                .with_registry(waiting_registry)
+                .without_timeout(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("the waiting execution should reach its tool")
+        .expect("the wait callback should signal start");
+
+    let quick = tokio::time::timeout(
+        Duration::from_secs(10),
+        execute(
+            r#"export default await invokeInternal({ name: "overlap__quick" });"#,
+            ExecuteOptions::new().with_registry(registry),
+        ),
+    )
+    .await
+    .expect("the independent execution should finish while the first tool waits")
+    .expect("the independent execution should return a result");
+    assert!(quick.success, "stderr: {}", quick.stderr);
+    assert_eq!(quick.output, Some(json!("pong")));
+
+    release_tx.send(()).expect("release the pending tool");
+    let waiting = waiting
+        .await
+        .expect("the waiting execution task should finish")
+        .expect("the waiting execution should return a result");
+    assert!(waiting.success, "stderr: {}", waiting.stderr);
+    assert_eq!(waiting.output, Some(json!("released")));
+}
