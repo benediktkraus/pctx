@@ -1,22 +1,201 @@
+use futures::{StreamExt, stream::BoxStream};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::{
     RoleClient, ServiceExt,
-    model::{ClientCapabilities, ClientInfo, Implementation, InitializeRequestParams},
+    model::{
+        ClientCapabilities, ClientInfo, ClientJsonRpcMessage, ClientNotification, Implementation,
+        InitializeRequestParams, RequestId,
+    },
     service::{ClientInitializeError, RunningService},
     transport::{
         StreamableHttpClientTransport,
         child_process::{ConfigureCommandExt, TokioChildProcess},
-        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
+        streamable_http_client::{
+            SseError, StreamableHttpClient, StreamableHttpClientTransportConfig,
+            StreamableHttpError, StreamableHttpPostResponse,
+        },
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sse_stream::Sse;
 use std::str::FromStr;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, Weak},
+};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 pub use rmcp::ServiceError;
 
 use super::auth::AuthConfig;
+
+#[derive(Clone)]
+struct CancellableHttpClient {
+    inner: reqwest::Client,
+    active_requests: Arc<Mutex<HashMap<RequestId, Weak<CancellationToken>>>>,
+}
+
+impl CancellableHttpClient {
+    fn new(inner: reqwest::Client) -> Self {
+        Self {
+            inner,
+            active_requests: Arc::default(),
+        }
+    }
+
+    fn remove_request(
+        active_requests: &Mutex<HashMap<RequestId, Weak<CancellationToken>>>,
+        request_id: &RequestId,
+        token: &Arc<CancellationToken>,
+    ) {
+        let weak_token = Arc::downgrade(token);
+        let mut requests = active_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if requests
+            .get(request_id)
+            .is_some_and(|registered| registered.ptr_eq(&weak_token))
+        {
+            requests.remove(request_id);
+        }
+    }
+
+    fn cancel_notification(
+        active_requests: &Mutex<HashMap<RequestId, Weak<CancellationToken>>>,
+        message: &ClientJsonRpcMessage,
+    ) {
+        if let ClientJsonRpcMessage::Notification(notification) = message
+            && let ClientNotification::CancelledNotification(cancelled) = &notification.notification
+        {
+            Self::cancel_request(active_requests, &cancelled.params.request_id);
+        }
+    }
+
+    fn cancel_request(
+        active_requests: &Mutex<HashMap<RequestId, Weak<CancellationToken>>>,
+        request_id: &RequestId,
+    ) {
+        let token = active_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request_id)
+            .and_then(|token| token.upgrade());
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn cancellable_stream(
+        stream: BoxStream<'static, Result<Sse, SseError>>,
+        request_id: RequestId,
+        token: Arc<CancellationToken>,
+        active_requests: Arc<Mutex<HashMap<RequestId, Weak<CancellationToken>>>>,
+    ) -> BoxStream<'static, Result<Sse, SseError>> {
+        futures::stream::unfold(
+            (stream, request_id, token, active_requests),
+            |(mut stream, request_id, token, active_requests)| async move {
+                tokio::select! {
+                    event = stream.next() => match event {
+                        Some(event) => Some((event, (stream, request_id, token, active_requests))),
+                        None => {
+                            Self::remove_request(&active_requests, &request_id, &token);
+                            None
+                        }
+                    },
+                    () = token.cancelled() => {
+                        Self::remove_request(&active_requests, &request_id, &token);
+                        None
+                    }
+                }
+            },
+        )
+        .boxed()
+    }
+}
+
+impl StreamableHttpClient for CancellableHttpClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let pending_request = match &message {
+            ClientJsonRpcMessage::Request(request) => {
+                let request_id = request.id.clone();
+                let token = Arc::new(CancellationToken::new());
+                let mut requests = self
+                    .active_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                requests.retain(|_, registered| registered.strong_count() > 0);
+                requests.insert(request_id.clone(), Arc::downgrade(&token));
+                Some((request_id, token))
+            }
+            ClientJsonRpcMessage::Notification(_) => {
+                Self::cancel_notification(&self.active_requests, &message);
+                None
+            }
+            _ => None,
+        };
+
+        let response = self
+            .inner
+            .post_message(uri, message, session_id, auth_header, custom_headers)
+            .await;
+        match response {
+            Ok(StreamableHttpPostResponse::Sse(stream, session_id)) => {
+                if let Some((request_id, token)) = pending_request {
+                    let stream = Self::cancellable_stream(
+                        stream,
+                        request_id,
+                        token,
+                        Arc::clone(&self.active_requests),
+                    );
+                    Ok(StreamableHttpPostResponse::Sse(stream, session_id))
+                } else {
+                    Ok(StreamableHttpPostResponse::Sse(stream, session_id))
+                }
+            }
+            other => {
+                if let Some((request_id, token)) = pending_request {
+                    Self::remove_request(&self.active_requests, &request_id, &token);
+                }
+                other
+            }
+        }
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.inner
+            .delete_session(uri, session_id, auth_header, custom_headers)
+            .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.inner
+            .get_stream(uri, session_id, last_event_id, auth_header, custom_headers)
+            .await
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -168,7 +347,7 @@ impl ServerConfig {
                     .map_err(|e| McpConnectionError::Failed(e.to_string()))?;
 
                 let transport = StreamableHttpClientTransport::with_client(
-                    reqwest_client,
+                    CancellableHttpClient::new(reqwest_client),
                     StreamableHttpClientTransportConfig::with_uri(http_cfg.url.as_str()),
                 );
                 match init_request.serve(transport).await {
@@ -238,7 +417,7 @@ pub enum McpConnectionError {
 
 #[cfg(test)]
 mod tests {
-    use super::ServerConfig;
+    use super::*;
     use serde_json::json;
 
     #[test]
@@ -269,6 +448,49 @@ mod tests {
         assert_eq!(
             stdio.env.get("NODE_ENV").map(String::as_str),
             Some("development")
+        );
+    }
+
+    #[tokio::test]
+    async fn matching_cancelled_notification_stops_only_its_sse_stream() {
+        let active_requests: Arc<Mutex<HashMap<RequestId, Weak<CancellationToken>>>> =
+            Arc::default();
+        let request_id = RequestId::Number(77);
+        let other_request_id = RequestId::Number(78);
+        let request_token = Arc::new(CancellationToken::new());
+        let other_request_token = Arc::new(CancellationToken::new());
+        {
+            let mut requests = active_requests.lock().unwrap();
+            requests.insert(request_id.clone(), Arc::downgrade(&request_token));
+            requests.insert(
+                other_request_id.clone(),
+                Arc::downgrade(&other_request_token),
+            );
+        }
+
+        let mut stream = CancellableHttpClient::cancellable_stream(
+            futures::stream::pending().boxed(),
+            request_id.clone(),
+            Arc::clone(&request_token),
+            Arc::clone(&active_requests),
+        );
+        let notification: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 77, "reason": "request cancelled" }
+        }))
+        .expect("valid MCP cancellation notification");
+
+        CancellableHttpClient::cancel_notification(&active_requests, &notification);
+
+        assert!(stream.next().await.is_none());
+        assert!(request_token.is_cancelled());
+        assert!(!other_request_token.is_cancelled());
+        assert!(
+            active_requests
+                .lock()
+                .unwrap()
+                .contains_key(&other_request_id)
         );
     }
 }

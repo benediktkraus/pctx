@@ -16,6 +16,9 @@ anyhow = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+futures = "0.3"
+tokio-util = { workspace = true }
+sse-stream = "0.2"
 tokio = { workspace = true, features = ["macros", "rt", "process"] }
 url = { workspace = true, features = ["serde"] }
 keyring = { version = "3", features = [

@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, trace, warn};
 
 use crate::{
@@ -596,11 +597,39 @@ export default result;"#,
         disclosure: ToolDisclosure,
         registry: Option<PctxRegistry>,
     ) -> Result<ExecuteTypescriptOutput> {
-        let registry: PctxRegistry = if let Some(r) = registry {
+        self.execute_typescript_inner(code, disclosure, registry, None)
+            .await
+    }
+
+    /// Execute an MCP Code Mode request without an elapsed-time deadline.
+    /// The request cancellation token remains active for both JavaScript and upstream MCP calls.
+    pub async fn execute_typescript_with_cancellation(
+        &self,
+        code: &str,
+        disclosure: ToolDisclosure,
+        registry: Option<PctxRegistry>,
+        cancellation_token: CancellationToken,
+    ) -> Result<ExecuteTypescriptOutput> {
+        self.execute_typescript_inner(code, disclosure, registry, Some(cancellation_token))
+            .await
+    }
+
+    #[instrument(skip(self, registry, code, cancellation_token), err)]
+    async fn execute_typescript_inner(
+        &self,
+        code: &str,
+        disclosure: ToolDisclosure,
+        registry: Option<PctxRegistry>,
+        cancellation_token: Option<CancellationToken>,
+    ) -> Result<ExecuteTypescriptOutput> {
+        let mut registry: PctxRegistry = if let Some(r) = registry {
             r
         } else {
             self.default_registry()?
         };
+        if let Some(token) = cancellation_token.as_ref() {
+            registry = registry.with_cancellation_token(token.clone());
+        }
 
         let timer = std::time::Instant::now();
         info!(
@@ -707,11 +736,13 @@ export default result;"#,
 
         trace!("Executing TypeScript in sandbox:\n{to_execute}");
 
-        let execution_res = pctx_executor::execute(
-            &to_execute,
-            pctx_executor::ExecuteOptions::new().with_registry(registry),
-        )
-        .await?;
+        let mut execution_options = pctx_executor::ExecuteOptions::new().with_registry(registry);
+        let execution_res = if let Some(token) = cancellation_token {
+            execution_options = execution_options.without_timeout();
+            pctx_executor::execute_with_cancellation(&to_execute, execution_options, token).await?
+        } else {
+            pctx_executor::execute(&to_execute, execution_options).await?
+        };
 
         if execution_res.success {
             info!(

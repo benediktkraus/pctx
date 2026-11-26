@@ -3,39 +3,115 @@ use deno_core::ModuleCodeString;
 use deno_core::RuntimeOptions;
 use deno_core::anyhow;
 use deno_core::error::CoreError;
-use futures::lock::Mutex;
+use futures::{
+    future::poll_fn,
+    lock::{Mutex, MutexGuard},
+};
 use pctx_registry::PctxRegistry;
 pub use pctx_type_check_runtime::{CheckResult, Diagnostic, is_relevant_error};
 use pctx_type_check_runtime::{init_v8_platform, type_check};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::{
+    future::Future,
     rc::Rc,
-    time::{Duration, SystemTime},
+    task::{Context, Poll, Wake, Waker},
+    time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 pub mod events;
 
-/// Process-wide mutex to serialize all V8 isolate creation and usage.
+/// Serializes V8 isolate creation, active runtime polls, result extraction, and destruction.
 ///
-/// V8 isolates share platform-level state (code pages, thread pool, etc.) that is not
-/// safe to access concurrently from multiple OS threads. All code that creates or uses
-/// a `JsRuntime` must hold this lock for the runtime's entire lifetime.
-///
-/// This mutex is acquired by `execute()` and held for both type checking and code execution.
+/// An execution releases this lock only when its futures return `Pending`, while no V8
+/// code is running. This lets another MCP request make progress while a script awaits a
+/// tool result without allowing concurrent V8 access from different OS threads.
 static V8_MUTEX: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| {
     init_v8_platform();
     Mutex::new(())
 });
 
+/// Synchronous serialization for V8 entry points and runtime destruction.
+///
+/// Unlike `V8_MUTEX`, this lock is also available to `Drop` paths, where async
+/// mutex acquisition is not possible.
+static V8_ACCESS: StdMutex<()> = StdMutex::new(());
+
+fn lock_v8_access() -> std::sync::MutexGuard<'static, ()> {
+    V8_ACCESS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct ThreadUnparker(std::thread::Thread);
+
+impl Wake for ThreadUnparker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+struct WatchdogStop {
+    stopped: Arc<AtomicBool>,
+    thread: Arc<StdMutex<Option<std::thread::Thread>>>,
+}
+
+impl WatchdogStop {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            thread.unpark();
+        }
+    }
+}
+
+impl Drop for WatchdogStop {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct SerializedJsRuntime(Option<JsRuntime>);
+
+impl SerializedJsRuntime {
+    fn new(runtime: JsRuntime) -> Self {
+        Self(Some(runtime))
+    }
+
+    fn get_mut(&mut self) -> &mut JsRuntime {
+        self.0.as_mut().expect("runtime already dropped")
+    }
+
+    fn drop_under_guard(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for SerializedJsRuntime {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _guard = lock_v8_access();
+            self.drop_under_guard();
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, DenoExecutorError>;
 
 /// How long a script may run before it is stopped.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+const NO_TIMEOUT: Duration = Duration::MAX;
 
 #[derive(Clone)]
 pub struct ExecuteOptions {
@@ -81,6 +157,15 @@ impl ExecuteOptions {
         self.timeout = timeout;
         self
     }
+
+    /// Do not stop execution based on elapsed wall-clock time.
+    ///
+    /// Use [`execute_with_cancellation`] to also stop when the owning request is cancelled.
+    #[must_use]
+    pub fn without_timeout(mut self) -> Self {
+        self.timeout = NO_TIMEOUT;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +195,9 @@ pub struct ExecuteResult {
 
 #[derive(Debug, Error)]
 pub enum DenoExecutorError {
+    #[error("Execution cancelled")]
+    Cancelled,
+
     #[error("Internal check error: {0}")]
     InternalError(String),
 
@@ -149,6 +237,25 @@ pub enum DenoExecutorError {
 /// # }
 /// ```
 pub async fn execute(code: &str, options: ExecuteOptions) -> Result<ExecuteResult> {
+    execute_inner(code, options, None).await
+}
+
+/// Execute code with a request cancellation signal and the supplied execution options.
+///
+/// This is the cancellable counterpart of [`execute`].
+pub async fn execute_with_cancellation(
+    code: &str,
+    options: ExecuteOptions,
+    cancellation_token: CancellationToken,
+) -> Result<ExecuteResult> {
+    execute_inner(code, options, Some(cancellation_token)).await
+}
+
+async fn execute_inner(
+    code: &str,
+    options: ExecuteOptions,
+    cancellation_token: Option<CancellationToken>,
+) -> Result<ExecuteResult> {
     debug!(
         code_length = code.len(),
         "Code submitted for typecheck & execution"
@@ -156,13 +263,21 @@ pub async fn execute(code: &str, options: ExecuteOptions) -> Result<ExecuteResul
 
     let started_at = SystemTime::now();
 
-    // Acquire V8 mutex for the entire operation (type check + execution)
-    // This ensures no concurrent V8 isolate usage across the process
-    let _guard = V8_MUTEX.lock().await;
+    let v8_guard = acquire_v8_lock(cancellation_token.as_ref()).await?;
 
     let typecheck_started_at = SystemTime::now();
-    let check_result = run_type_check(code)?;
+    let check_result = {
+        let _active_v8 = lock_v8_access();
+        run_type_check(code)?
+    };
     let typecheck_ended_at = SystemTime::now();
+
+    if cancellation_token
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return Err(DenoExecutorError::Cancelled);
+    }
 
     // Check if we have diagnostics
     if !check_result.diagnostics.is_empty() {
@@ -203,7 +318,7 @@ pub async fn execute(code: &str, options: ExecuteOptions) -> Result<ExecuteResul
 
     debug!(runtime = "type_check", "Type check passed");
 
-    let exec_result = execute_code(code, options)
+    let exec_result = execute_code(code, options, cancellation_token, v8_guard)
         .await
         .map_err(|e| DenoExecutorError::InternalError(e.to_string()))?;
 
@@ -249,6 +364,19 @@ pub async fn execute(code: &str, options: ExecuteOptions) -> Result<ExecuteResul
         },
         registry: exec_result.registry,
     })
+}
+
+async fn acquire_v8_lock(
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<MutexGuard<'static, ()>> {
+    match cancellation_token {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(DenoExecutorError::Cancelled),
+            guard = V8_MUTEX.lock() => Ok(guard),
+        },
+        None => Ok(V8_MUTEX.lock().await),
+    }
 }
 
 #[tracing::instrument(skip(code), fields(runtime = "type_check", code_length = code.len()))]
@@ -346,10 +474,12 @@ struct InternalExecuteResult {
 async fn execute_code(
     code: &str,
     options: ExecuteOptions,
+    cancellation_token: Option<CancellationToken>,
+    _v8_guard: MutexGuard<'static, ()>,
 ) -> anyhow::Result<InternalExecuteResult> {
     debug!("Starting code execution");
 
-    // Note: V8_MUTEX is held by the caller (execute()) for the entire operation
+    // The caller holds V8_MUTEX while the runtime and module are created.
 
     // Transpile TypeScript to JavaScript
     let js_code = match pctx_deno_transpiler::transpile(code, None) {
@@ -389,11 +519,14 @@ async fn execute_code(
     // User code is passed in directly and the runtime's own modules come from the snapshot,
     // so nothing needs a module loader. `NoopModuleLoader` rejects every `import()`; a
     // filesystem loader would let sandboxed code read arbitrary files from the host.
-    let mut js_runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(deno_core::NoopModuleLoader)),
-        startup_snapshot: Some(pctx_code_execution_runtime::RUNTIME_SNAPSHOT),
-        extensions,
-        ..Default::default()
+    let mut js_runtime = SerializedJsRuntime::new({
+        let _active_v8 = lock_v8_access();
+        JsRuntime::new(RuntimeOptions {
+            module_loader: Some(Rc::new(deno_core::NoopModuleLoader)),
+            startup_snapshot: Some(pctx_code_execution_runtime::RUNTIME_SNAPSHOT),
+            extensions,
+            ..Default::default()
+        })
     });
 
     // Create the main module specifier
@@ -401,10 +534,13 @@ async fn execute_code(
 
     // Load and evaluate the transpiled code as a module
     debug!(main_module =? main_module, "Loading module into runtime");
-    let mod_id = match js_runtime
-        .load_side_es_module_from_code(&main_module, ModuleCodeString::from(js_code))
-        .await
-    {
+    let mod_id = match {
+        let _active_v8 = lock_v8_access();
+        js_runtime
+            .get_mut()
+            .load_side_es_module_from_code(&main_module, ModuleCodeString::from(js_code))
+            .await
+    } {
         Ok(id) => {
             debug!(module_id = id, "Module loaded successfully");
             id
@@ -425,69 +561,191 @@ async fn execute_code(
         }
     };
 
-    // A script that never finishes would hold V8_MUTEX, and with it every later
-    // execution in this process, forever. Only another thread can stop a script
-    // that never yields, so a watchdog terminates it at the deadline.
-    let timeout = options.timeout;
-    let isolate = js_runtime.v8_isolate().thread_safe_handle();
+    // A watchdog runs outside the executor thread so cancellation can interrupt
+    // synchronous JavaScript that never yields. Polling the token here only sets
+    // the cancellation signal; it does not impose an elapsed-time limit.
+    let timeout = (options.timeout != NO_TIMEOUT).then_some(options.timeout);
+    let isolate = js_runtime.get_mut().v8_isolate().thread_safe_handle();
     let terminated = Arc::new(AtomicBool::new(false));
-    let (finished, finished_rx) = channel::<()>();
-    let watchdog = {
+    let (watchdog_stop, watchdog) = if timeout.is_some() || cancellation_token.is_some() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let watcher_thread = Arc::new(StdMutex::new(None));
+        let stopped_for_thread = stopped.clone();
+        let thread_for_thread = watcher_thread.clone();
         let terminated = terminated.clone();
-        std::thread::spawn(move || {
-            if finished_rx.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
-                terminated.store(true, Ordering::SeqCst);
-                isolate.terminate_execution();
+        let cancellation_token = cancellation_token.clone();
+        let watchdog_isolate = isolate.clone();
+        let deadline = timeout.and_then(|duration| Instant::now().checked_add(duration));
+        let watchdog = std::thread::spawn(move || {
+            let current_thread = std::thread::current();
+            *thread_for_thread
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(current_thread.clone());
+            let waker = Waker::from(Arc::new(ThreadUnparker(current_thread.clone())));
+            let mut context = Context::from_waker(&waker);
+            let mut cancellation_future =
+                cancellation_token.map(|token| Box::pin(token.cancelled_owned()));
+            loop {
+                if stopped_for_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                let cancelled = cancellation_future.as_mut().is_some_and(|future| {
+                    matches!(future.as_mut().poll(&mut context), Poll::Ready(()))
+                });
+                let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                if cancelled || timed_out {
+                    terminated.store(true, Ordering::SeqCst);
+                    watchdog_isolate.terminate_execution();
+                    break;
+                }
+                match deadline {
+                    Some(deadline) => std::thread::park_timeout(
+                        deadline.saturating_duration_since(Instant::now()),
+                    ),
+                    None => std::thread::park(),
+                }
             }
-        })
+        });
+        (
+            Some(WatchdogStop {
+                stopped,
+                thread: watcher_thread,
+            }),
+            Some(watchdog),
+        )
+    } else {
+        (None, None)
     };
 
     // Evaluate the module
     debug!("Evaluating module");
-    let eval_future = js_runtime.mod_evaluate(mod_id);
+    let eval_future = {
+        let _active_v8 = lock_v8_access();
+        js_runtime.get_mut().mod_evaluate(mod_id)
+    };
 
     // Run the event loop to completion
     debug!("Running event loop");
-    let event_loop_future = js_runtime.run_event_loop(deno_core::PollEventLoopOptions {
-        wait_for_inspector: false,
-    });
+    let event_loop_future = {
+        let _active_v8 = lock_v8_access();
+        js_runtime
+            .get_mut()
+            .run_event_loop(deno_core::PollEventLoopOptions {
+                wait_for_inspector: false,
+            })
+    };
 
-    // Drive both futures together - wait for BOTH to complete. A script waiting
-    // on something that never settles leaves V8 idle, with nothing for the
-    // watchdog to terminate, so the timer ends that case.
-    let joined = tokio::time::timeout(timeout, async {
-        futures::join!(eval_future, event_loop_future)
-    })
-    .await;
-    drop(finished);
-    let _ = watchdog.join();
+    // Keep the caller's V8_MUTEX guard for the complete runtime lifetime. V8
+    // isolates cannot be interleaved while one is suspended in an async op.
+    let mut joined_future = Box::pin(async { futures::join!(eval_future, event_loop_future) });
+    let mut execution_future = Box::pin(poll_fn(|cx| {
+        let _active_v8 = lock_v8_access();
+        joined_future.as_mut().poll(cx)
+    }));
 
-    let (eval_result, event_loop_result) = match joined {
-        Ok(results) if !terminated.load(Ordering::SeqCst) => results,
-        _ => {
-            warn!(timeout_s = timeout.as_secs(), "Execution timed out");
-            return Ok(InternalExecuteResult {
-                success: false,
-                output: None,
-                error: Some(ExecutionError {
-                    message: format!("Execution exceeded {}s and was stopped", timeout.as_secs()),
-                    stack: None,
-                }),
-                stdout: String::new(),
-                stderr: String::new(),
-                registry: options.registry,
-            });
+    let cancellation = async {
+        match cancellation_token.as_ref() {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
         }
+    };
+    let timeout_future = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(cancellation);
+    tokio::pin!(timeout_future);
+
+    enum ExecutionOutcome {
+        Completed(
+            (
+                std::result::Result<(), CoreError>,
+                std::result::Result<(), CoreError>,
+            ),
+        ),
+        Cancelled,
+        TimedOut,
+    }
+    let outcome = tokio::select! {
+        biased;
+        result = &mut execution_future => ExecutionOutcome::Completed(result),
+        _ = &mut cancellation => ExecutionOutcome::Cancelled,
+        _ = &mut timeout_future => ExecutionOutcome::TimedOut,
+    };
+
+    let stop_reason = match &outcome {
+        ExecutionOutcome::Cancelled => Some("Execution cancelled and was stopped".to_string()),
+        ExecutionOutcome::TimedOut => Some(format!(
+            "Execution exceeded {}s and was stopped",
+            timeout
+                .expect("timeout branch requires a timeout")
+                .as_secs()
+        )),
+        ExecutionOutcome::Completed(_) if terminated.load(Ordering::SeqCst) => {
+            if cancellation_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                Some("Execution cancelled and was stopped".to_string())
+            } else {
+                Some(format!(
+                    "Execution exceeded {}s and was stopped",
+                    timeout.unwrap_or_default().as_secs()
+                ))
+            }
+        }
+        ExecutionOutcome::Completed(_) => None,
+    };
+
+    if stop_reason.is_some() {
+        terminated.store(true, Ordering::SeqCst);
+        isolate.terminate_execution();
+    }
+    if let Some(watchdog_stop) = &watchdog_stop {
+        watchdog_stop.stop();
+    }
+    if let Some(watchdog) = watchdog {
+        let _ = watchdog.join();
+    }
+
+    // Cleanup, result extraction, and JsRuntime destruction also touch V8 and
+    // therefore remain serialized, including cancellation and timeout paths.
+    let active_guard = lock_v8_access();
+    drop(execution_future);
+    drop(joined_future);
+    if let Some(message) = stop_reason {
+        js_runtime.drop_under_guard();
+        drop(active_guard);
+        return Ok(InternalExecuteResult {
+            success: false,
+            output: None,
+            error: Some(ExecutionError {
+                message,
+                stack: None,
+            }),
+            stdout: String::new(),
+            stderr: String::new(),
+            registry: options.registry,
+        });
+    }
+
+    let ExecutionOutcome::Completed((eval_result, event_loop_result)) = outcome else {
+        unreachable!("stopped execution returned above")
     };
     debug!("Eval and event loop futures resolved");
 
-    process_execution_results(
-        &mut js_runtime,
+    let result = process_execution_results(
+        js_runtime.get_mut(),
         mod_id,
         eval_result.err(),
         event_loop_result.err(),
         options.registry,
-    )
+    );
+    js_runtime.drop_under_guard();
+    drop(active_guard);
+    Ok(result?)
 }
 
 #[tracing::instrument(skip_all)]

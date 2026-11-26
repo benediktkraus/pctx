@@ -6,7 +6,13 @@ use crate::{
     },
 };
 use pctx_config::server::ServerConfig;
-use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, RawContent};
+use rmcp::{
+    model::{
+        CallToolRequestParams, CallToolResult, ClientRequest, JsonObject, RawContent, Request,
+        ServerResult,
+    },
+    service::PeerRequestOptions,
+};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -15,6 +21,7 @@ use std::{
     sync::{Arc, RwLock},
     time::{Instant, SystemTime},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 
 pub type CallbackFn = Arc<
@@ -68,6 +75,8 @@ pub struct PctxRegistry {
     /// [`invoke`]: PctxRegistry::invoke
     /// [`trace`]: PctxRegistry::trace
     trace: RegistryTrace,
+    /// Cancellation inherited from the enclosing Code Mode request, when present.
+    cancellation_token: Option<CancellationToken>,
 }
 
 impl PctxRegistry {
@@ -91,6 +100,12 @@ impl PctxRegistry {
     /// that upstream connections survive across `execute_typescript` calls.
     pub fn with_pool(mut self, pool: Arc<McpConnectionPool>) -> Self {
         self.connection_pool = pool;
+        self
+    }
+
+    /// Attach the enclosing MCP request cancellation signal to downstream calls.
+    pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
+        self.cancellation_token = Some(token);
         self
     }
 
@@ -314,26 +329,87 @@ impl PctxRegistry {
                 info!("Calling MCP tool");
                 debug!(args = ?args_json, "MCP tool arguments");
 
-                let (client, cached_client) = self
-                    .connection_pool
-                    .get_or_connect(&server)
-                    .await
-                    .map_err(|err| {
-                        warn!(
-                            server = %mcp_id.sever_name,
-                            error = %err,
-                            "Could not connect to MCP: initialization failure"
-                        );
-                        err
-                    })?;
+                let connection = if let Some(token) = self.cancellation_token.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => {
+                            return Err(RegistryError::ToolCall(
+                                "MCP request cancelled while connecting".to_string(),
+                            ));
+                        }
+                        result = self.connection_pool.get_or_connect(&server) => result,
+                    }
+                } else {
+                    self.connection_pool.get_or_connect(&server).await
+                };
+                let (client, cached_client) = connection.map_err(|err| {
+                    warn!(
+                        server = %mcp_id.sever_name,
+                        error = %err,
+                        "Could not connect to MCP: initialization failure"
+                    );
+                    err
+                })?;
 
                 let mut params = CallToolRequestParams::new(mcp_id.tool_name.to_string());
                 if let Some(args) = args {
                     params = params.with_arguments(args);
                 }
-                let tool_result = client.call_tool(params).await.map_err(|e| {
-                    RegistryError::ToolCall(format!("Tool call \"{}\" failed: {e}", mcp_id.id()))
-                });
+                let mut request = client
+                    .send_cancellable_request(
+                        ClientRequest::CallToolRequest(Request::new(params)),
+                        PeerRequestOptions::no_options(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        RegistryError::ToolCall(format!(
+                            "Tool call \"{}\" failed: {e}",
+                            mcp_id.id()
+                        ))
+                    })?;
+                let response = if let Some(token) = self.cancellation_token.as_ref() {
+                    let response = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => None,
+                        response = &mut request.rx => Some(response),
+                    };
+                    match response {
+                        None => {
+                            if let Err(error) = request
+                                .cancel(Some("enclosing MCP request cancelled".to_string()))
+                                .await
+                            {
+                                warn!(error = %error, "Could not forward MCP cancellation");
+                            }
+                            return Err(RegistryError::ToolCall(format!(
+                                "Tool call \"{}\" cancelled",
+                                mcp_id.id()
+                            )));
+                        }
+                        Some(response) => response.map_err(|_| {
+                            RegistryError::ToolCall(format!(
+                                "Tool call \"{}\" transport closed",
+                                mcp_id.id()
+                            ))
+                        })?,
+                    }
+                } else {
+                    request.await_response().await
+                };
+                let tool_result = response
+                    .map_err(|e| {
+                        RegistryError::ToolCall(format!(
+                            "Tool call \"{}\" failed: {e}",
+                            mcp_id.id()
+                        ))
+                    })
+                    .and_then(|response| match response {
+                        ServerResult::CallToolResult(result) => Ok(result),
+                        other => Err(RegistryError::ToolCall(format!(
+                            "Tool call \"{}\" returned an unexpected response: {other:?}",
+                            mcp_id.id()
+                        ))),
+                    });
 
                 let result = tool_result.and_then(|tool_result| {
                     let is_error = tool_result.is_error.unwrap_or(false);

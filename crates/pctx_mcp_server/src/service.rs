@@ -21,6 +21,7 @@ use rmcp::{
     tool, tool_router,
 };
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument};
 use uuid::Uuid;
 
@@ -221,7 +222,8 @@ impl PctxMcpService {
         ctx: RequestContext<RoleServer>,
         Parameters(input): Parameters<ExecuteTypescriptInput>,
     ) -> McpResult<CallToolResult> {
-        self.handle_execute_typescript(input, self.get_session_id(ctx))
+        let cancellation_token = ctx.ct.clone();
+        self.handle_execute_typescript(input, self.get_session_id(ctx), cancellation_token)
             .await
     }
 
@@ -288,6 +290,7 @@ impl PctxMcpService {
         &self,
         input: ExecuteTypescriptInput,
         session_id: Option<String>,
+        cancellation_token: CancellationToken,
     ) -> McpResult<CallToolResult> {
         // Capture current tracing context to propagate to spawned thread
         let current_span = tracing::Span::current();
@@ -296,6 +299,7 @@ impl PctxMcpService {
         let code_mode = self.code_mode.clone();
         let code = input.code;
         let style = self.disclosure;
+        let cancellation_token = cancellation_token.clone();
 
         let execution_output = tokio::task::spawn_blocking(move || -> Result<_, anyhow::Error> {
             // Enter the captured span context in the new thread
@@ -309,7 +313,12 @@ impl PctxMcpService {
 
             rt.block_on(async {
                 code_mode
-                    .execute_typescript(&code, style, Some(registry))
+                    .execute_typescript_with_cancellation(
+                        &code,
+                        style,
+                        Some(registry),
+                        cancellation_token,
+                    )
                     .await
                     .map_err(|e| anyhow::anyhow!("Execution error: {e}"))
             })
